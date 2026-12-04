@@ -6,9 +6,18 @@ from dotenv import load_dotenv
 
 load_dotenv()
 API_KEY = os.getenv("JOOBLE_API_KEY")
-URL = f"https://jooble.org/api/{API_KEY}"
+# Domaine FRANÇAIS : la clé est liée à ce domaine (jooble.org renvoie 403)
+URL = f"https://fr.jooble.org/api/{API_KEY}"
 
-# --- Paramètres de la collecte ---
+# --- Budget : Jooble autorise 100 appels par jour ---
+BUDGET_APPELS = 90        # on garde 10 appels de marge pour les tests
+PAGES_MAX = 2             # pages par recherche
+PAUSE = 0.5               # pause (en secondes) entre deux appels
+
+MOTS_CLES_PAR_VILLE = ["data analyst", "data scientist", "data engineer"]
+
+VILLES = ["Paris", "Lyon", "Toulouse", "Nantes", "Lille", "Bordeaux", "Marseille", "Rennes"]
+
 MOTS_CLES_NATIONAUX = [
     "data analyst", "data scientist", "data engineer", "intelligence artificielle",
     "machine learning", "business intelligence", "data visualisation", "BI analyst",
@@ -17,33 +26,30 @@ MOTS_CLES_NATIONAUX = [
     "Tableau software", "AWS data", "Azure data", "Spark data", "data analyst alternance",
 ]
 
-# Pour les villes, on garde les mots-clés les plus importants (sinon trop d'appels)
-MOTS_CLES_PAR_VILLE = [
-    "data analyst", "data scientist", "data engineer",
-    "intelligence artificielle", "machine learning",
-]
-
-VILLES = [
-    "Paris", "Lyon", "Toulouse", "Nantes", "Lille",
-    "Bordeaux", "Marseille", "Rennes", "Grenoble", "Strasbourg",
-]
-
-PAGES_MAX = 5      # nombre maximum de pages par recherche
-PAUSE = 0.5        # pause (en secondes) entre deux appels
+appels_effectues = 0      # compteur global du nombre d'appels
 
 
 class QuotaDepasse(Exception):
-    """Erreur levée quand Jooble répond 429 (trop de requêtes)."""
+    """Jooble a répondu 429 (trop de requêtes)."""
+    pass
+
+
+class BudgetAtteint(Exception):
+    """On a atteint notre propre limite d'appels pour aujourd'hui."""
     pass
 
 
 def rechercher_offres(mots_cles, lieu="France", page=1):
     """Interroge l'API Jooble. N'affiche JAMAIS l'URL (elle contient la clé)."""
+    global appels_effectues
+    if appels_effectues >= BUDGET_APPELS:
+        raise BudgetAtteint()
+    appels_effectues += 1
+
     corps_requete = {"keywords": mots_cles, "location": lieu, "page": page}
     try:
         reponse = requests.post(URL, json=corps_requete, timeout=30)
     except requests.exceptions.RequestException as erreur:
-        # type(erreur).__name__ donne juste le nom de l'erreur, sans l'URL
         print(f"   ⚠️ Erreur réseau pour '{mots_cles}' à {lieu} (page {page}) : {type(erreur).__name__}")
         return {}
 
@@ -59,17 +65,14 @@ def rechercher_offres(mots_cles, lieu="France", page=1):
 
 def collecter(mots_cles, lieu, offres_uniques):
     """Parcourt les pages d'une recherche et ajoute les nouvelles offres.
-    Renvoie (nombre de nouvelles offres, nombre d'appels effectués)."""
+    Renvoie le nombre de nouvelles offres."""
     nouvelles = 0
-    appels = 0
     for page in range(1, PAGES_MAX + 1):
         resultats = rechercher_offres(mots_cles, lieu, page)
-        appels += 1
         offres = resultats.get("jobs", [])
 
         if page == 1:
-            total_annonce = resultats.get("totalCount", "?")
-            print(f"'{mots_cles}' à {lieu} : {total_annonce} offres annoncées")
+            print(f"'{mots_cles}' à {lieu} : {resultats.get('totalCount', '?')} offres annoncées")
 
         if not offres:
             break
@@ -77,7 +80,6 @@ def collecter(mots_cles, lieu, offres_uniques):
         for offre in offres:
             id_offre = offre.get("id")
             if id_offre not in offres_uniques:
-                # On note la ville seulement si la recherche était faite sur une ville
                 offre["ville_recherche"] = lieu if lieu != "France" else None
                 offres_uniques[id_offre] = offre
                 nouvelles += 1
@@ -85,35 +87,29 @@ def collecter(mots_cles, lieu, offres_uniques):
         time.sleep(PAUSE)
 
     print(f"   → {nouvelles} nouvelles offres")
-    return nouvelles, appels
+    return nouvelles
 
 
 if __name__ == "__main__":
     offres_uniques = {}
-    total_appels = 0
 
     try:
-        # 1) D'abord par ville, pour conserver l'information de localisation
         print("=== Recherches par ville ===")
         for ville in VILLES:
             for mots_cles in MOTS_CLES_PAR_VILLE:
-                nouvelles, appels = collecter(mots_cles, ville, offres_uniques)
-                total_appels += appels
+                collecter(mots_cles, ville, offres_uniques)
 
-        # 2) Puis au niveau national, pour compléter
         print("\n=== Recherches nationales ===")
         for mots_cles in MOTS_CLES_NATIONAUX:
-            nouvelles, appels = collecter(mots_cles, "France", offres_uniques)
-            total_appels += appels
+            collecter(mots_cles, "France", offres_uniques)
 
     except QuotaDepasse:
         print("\n⛔ Quota Jooble atteint (erreur 429) : arrêt des appels.")
-        print("   Les offres déjà collectées sont quand même sauvegardées.")
+    except BudgetAtteint:
+        print(f"\n🛑 Budget de {BUDGET_APPELS} appels atteint : arrêt volontaire.")
 
-    avec_ville = sum(1 for o in offres_uniques.values() if o.get("ville_recherche"))
-    print(f"\nAppels effectués : {total_appels}")
+    print(f"\nAppels effectués : {appels_effectues} / {BUDGET_APPELS}")
     print(f"Total après dédoublonnage : {len(offres_uniques)} offres uniques")
-    print(f"Dont {avec_ville} avec une ville connue")
 
     with open("offres_brutes.json", "w", encoding="utf-8") as f:
         json.dump(list(offres_uniques.values()), f, ensure_ascii=False, indent=2)
