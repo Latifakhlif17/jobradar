@@ -3,6 +3,12 @@ import streamlit as st
 import pandas as pd
 import altair as alt
 from analyse import charger_offres, nettoyer_html
+import os
+import streamlit as st
+
+for cle in ["DB_NAME", "DB_USER", "DB_PASSWORD", "DB_HOST", "DB_PORT"]:
+    if cle in st.secrets:
+        os.environ[cle] = st.secrets[cle]
 
 st.set_page_config(page_title="JobRadar - Dashboard", layout="wide")
 
