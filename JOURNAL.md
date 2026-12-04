@@ -135,3 +135,82 @@ En élargissant la liste de mots-clés, j'ai remarqué que le nombre d'offres me
 
 ### Déploiement du dashboard en ligne
 Déployé `src/dashboard.py` sur Streamlit Community Cloud, connecté directement à mon dépôt GitHub (redéploiement automatique à chaque `git push` sur `main`). Les identifiants Supabase sont stockés dans les "Secrets" de Streamlit Cloud (jamais dans le code), avec un petit pont dans `dashboard.py` qui copie `st.secrets` vers `os.environ` pour que `connexion_bdd()` fonctionne à la fois en local (via `.env`) et en ligne. Lien : https://jobradar-bhnfjyrxn7p3ej2eu8wsye.streamlit.app/
+
+## 04/12/2026 – Étape 1 (suite) : Maximiser la collecte Jooble
+
+### Point de départ (mesuré avant toute modification)
+- Requêtes SQL dans Supabase : `COUNT(*)` et `GROUP BY DATE(date_collecte)`.
+- **263 offres** au total après 18 jours de collecte automatique.
+- 86 le premier jour, puis seulement **~10 nouvelles offres par jour** en moyenne
+  (le dédoublonnage `ON CONFLICT DO NOTHING` fonctionne : les offres déjà connues sont ignorées).
+- Un pic à 33 le 24/11, le jour où j'ai élargi les mots-clés : preuve que plus de recherches = plus d'offres.
+- Conclusion : à ce rythme, il faudrait environ un an pour avoir assez de données pour du Machine Learning.
+
+Notion apprise : toujours mesurer avant d'améliorer, pour pouvoir prouver l'effet des changements.
+
+### Améliorations du script `collecte_offres.py`
+- **Recherche par ville** (Paris, Lyon, Toulouse…) en plus de la recherche nationale :
+  récupère des offres invisibles en national, et donne la ville de chaque offre.
+  Les recherches par ville passent en premier, car mon dédoublonnage garde la première version d'une offre.
+- **Gestion des erreurs** avec `try/except` et `timeout=30` : une erreur réseau n'arrête plus toute la collecte.
+- **Pause** de 0,5 s entre deux appels (`time.sleep`) pour ne pas surcharger l'API.
+- **Mesures affichées** : `totalCount` (offres annoncées), nouvelles offres par recherche, nombre d'appels.
+
+### Problème 1 : erreur 429 (Too Many Requests)
+- Après ~50 appels, Jooble a refusé toutes les requêtes avec le code HTTP 429.
+- Le script continuait d'appeler pour rien → ajout d'un « coupe-circuit » (circuit breaker) :
+  une exception personnalisée `QuotaDepasse` arrête toutes les boucles dès le premier 429,
+  puis les offres déjà collectées sont sauvegardées.
+- Codes HTTP à retenir : 200 OK, 400 requête invalide, 401/403 accès refusé, 404 introuvable,
+  429 trop de requêtes, 500 erreur serveur.
+
+### Problème 2 : ma clé API s'affichait dans les logs
+- Le message d'erreur de `requests` contenait l'URL complète, et l'URL Jooble contient la clé.
+- Elle serait donc apparue dans le terminal et dans les logs de GitHub Actions.
+- Correction : je n'affiche plus que le code HTTP ou le nom de l'erreur (`type(erreur).__name__`), jamais l'URL.
+- J'ai demandé une nouvelle clé et l'ai remplacée dans `.env` et dans GitHub Secrets.
+
+Notion apprise : les secrets fuient souvent par les logs, pas seulement par le code.
+Une clé exposée se remplace.
+
+### Découverte 1 : le vrai quota de Jooble
+- Une source non officielle affirmait « 500 requêtes à vie par clé ».
+- L'email officiel de Jooble indique en réalité **100 requêtes par jour**.
+- Mon GitHub Actions du matin + mes tests avaient épuisé le quota du jour → d'où le 429.
+
+Notion apprise : vérifier une information auprès de la source officielle.
+
+### Découverte 2 : j'interrogeais le mauvais pays
+- Test des deux domaines avec la nouvelle clé (obtenue sur le formulaire français) :
+  - `jooble.org` → **403** (la clé est liée au domaine français)
+  - `fr.jooble.org` → **200**, et **11 790** offres annoncées pour « data analyst » à Paris (contre 11 avant)
+- Explication : mon ancienne clé interrogeait le site **américain** de Jooble.
+  D'où les offres en anglais (« Full-time », « Dunkirk »), peu nombreuses, et sans ville française.
+
+Notion apprise : quand les données semblent pauvres ou bizarres, enquêter sur leur source
+plutôt que s'en contenter. Ce changement a multiplié le volume disponible par plus de 1 000.
+
+### Budget d'appels
+- Quota de 100 appels/jour → je me fixe un budget de **90 appels** (10 de marge pour les tests).
+- Répartition : 8 villes × 3 mots-clés × 2 pages (48 appels) + 20 mots-clés nationaux × 2 pages (40 appels) = 88.
+- Une exception `BudgetAtteint` arrête la collecte si le compteur atteint 90.
+- Choix de seulement 2 pages par recherche : le script tourne chaque jour,
+  donc mieux vaut beaucoup de recherches peu profondes que peu de recherches très profondes.
+
+### Résultat
+- **1 583 offres uniques en un seul passage**, avec 88 appels et aucune erreur
+  (contre 94 offres le matin même, et 263 au total en 18 jours).
+- Stockage dans Supabase : [nombre d'offres insérées] → nouveau total : [total] offres.
+
+### Point de vigilance : le bruit dans les données
+- Certains mots-clés renvoient des nombres suspects :
+  - « Tableau software » : 108 374 offres (« tableau » est aussi un mot courant en français)
+  - « BI analyst » : 68 309 (plus que « data analyst », peu crédible)
+  - « data visualisation », « Azure data », « Spark data » : exactement 34 823 chacun
+- Hypothèse : Jooble ignore les mots qu'il ne connaît pas et ne cherche alors que « data »,
+  ce qui ramène des offres hors sujet.
+- Vérification : échantillon aléatoire de 30 titres (`ORDER BY random() LIMIT 30`) →
+  [X] sur 30 sont vraiment des métiers data/IA.
+
+Notion apprise : le volume n'est pas la qualité. Il faut mesurer la pertinence des données collectées.
+
